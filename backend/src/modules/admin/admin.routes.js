@@ -387,6 +387,26 @@ const studentSchema = z.object({
   guardianContact: contactSchema,
   address: z.string().min(5).max(300).optional(),
   admissionYear: z.number().int().min(1990).max(2100).optional(),
+  /**
+   * The full date of admission. OPTIONAL on create, and it defaults to the
+   * creation day when blank (resolved in the route, not here — see `admissionFieldsFor`).
+   *
+   * A school routinely enters a child weeks after they joined, and the transfer
+   * certificate must print the REAL admission date, not the day someone typed the
+   * row in �?" so the office may type it. It is a plain calendar date (`dateOnly`),
+   * the same shape `dob` uses, so no time or timezone is involved.
+   *
+   * READ-ONLY AFTER CREATION. This schema is shared by create, bulk AND update
+   * (four call sites), so "the update must not accept it" is NOT achieved by
+   * editing this line �?" the PUT handler strips it before the write. See the PUT
+   * route for why.
+   *
+   * NOTE: `admissionNo` is deliberately ABSENT from this schema, on every path.
+   * The number is ISSUED, never typed: a client that could send one could give two
+   * children the same number by hand and break the sequence this step exists to
+   * protect.
+   */
+  admittedOn: dateOnly.optional(),
   bloodGroup: z.string().max(5).optional(),
   /**
    * A date of birth is in the past by definition. A future one is a typo
@@ -964,6 +984,54 @@ const nextRollNumber = (students, year) => {
 };
 
 /**
+ * The two admission fields a CREATE writes: the number (issued) and the date
+ * (typed, or the creation day when blank).
+ *
+ * Kept OUT of `studentDataFrom` on purpose. That helper is shared with the PUT
+ * update path, and an edit must never rewrite either field �?" so the create sites
+ * spread this in themselves and the update path simply never sees it. This is the
+ * shared-`<ConfirmModal>` trap again: one shared thing, used by an update path we
+ * are not changing, so the new behaviour is added at the callers, not in the
+ * shared helper.
+ *
+ * The number is derived INSIDE the caller's transaction, from the numbers already
+ * issued (`enrollment.nextAdmissionNo`, which owns the sequence) �?" never passed
+ * in, never carried across a retry.
+ *
+ * `admittedOn`: the office may type it (`data.admittedOn`, a 'YYYY-MM-DD' string
+ * already validated by the schema); blank means the creation day. `apiDate`
+ * converts the string to a UTC-midnight Date, exactly as `dob` does, so it
+ * round-trips as a date with no time.
+ *
+ * @param {object} client a Prisma transaction handle
+ * @param {object} data the parsed create payload
+ * @returns {Promise<{admissionNo: string, admittedOn: Date}>}
+ */
+const admissionFieldsFor = async (client, data) => ({
+  admissionNo: await enrollment.nextAdmissionNo(client),
+  admittedOn: apiDate(data.admittedOn) ?? new Date(new Date().toISOString().slice(0, 10)),
+});
+
+/**
+ * Is this Prisma error a collision on the `admissionNo` unique index?
+ *
+ * A P2002 on `admissionNo` is a RACE, not a duplicate child: two simultaneous
+ * admissions can both read the same maximum and both compute the next number, and
+ * one of them loses on the unique index. That must be retried with a fresh read
+ * (the loser then takes the next number), NOT reported to the office as a
+ * duplicate admission. It is deliberately kept distinct from `DUPLICATE_IDENTITY`
+ * (a real duplicate child, which IS a 409 and stays one).
+ *
+ * Prisma reports the offending index in `meta.target`, as a string or a list
+ * depending on version. Match it loosely so a formatting change does not silently
+ * turn a retryable race into a 500.
+ */
+const isAdmissionNoCollision = (err) => (
+  err?.code === 'P2002'
+  && String(err?.meta?.target ?? '').includes('admissionNo')
+);
+
+/**
  * POST /api/v1/admin/students/bulk — create many students in one call.
  * Prefers multipart/form-data with a `file` field (.csv / .xlsx) parsed and
  * validated server-side, so a modified frontend can't bypass validation.
@@ -1293,6 +1361,12 @@ router.post('/students/bulk', bulkUpload.single('file'), async (req, res) => {
     // AFTER the row committed, so a plain retry would trip the rollNumber
     // unique constraint. On any failure, re-derive the next free roll number
     // from fresh DB state and retry with a fresh unique id.
+    // The admission number is re-derived the same way: the transaction re-runs
+    // `admissionFieldsFor`, so the retry reads the numbers issued so far afresh.
+    // A failed attempt that ROLLED BACK consumed nothing (the fresh read returns
+    // the same next number); one whose response was LOST after the row COMMITTED
+    // means that number is gone and the fresh read returns the next available.
+    // Either way nothing is carried across and nothing is burned.
     let row = null;
     for (let attempt = 0; attempt < 3 && !row; attempt += 1) {
       try {
@@ -1304,6 +1378,10 @@ router.post('/students/bulk', bulkUpload.single('file'), async (req, res) => {
             data: {
               id: `stu-${stamp}-${String(i + 1).padStart(4, '0')}${attempt ? `r${attempt}` : ''}`,
               ...(await studentDataFrom(entries[i])),
+              // Bulk rows are admissions too, so they take the next number on the
+              // same sequence as the single Add. `admittedOn` accepts the file's
+              // value when one was parsed, otherwise the creation day.
+              ...(await admissionFieldsFor(tx, entries[i])),
             },
             include: { class: { include: { level: true } } },
           });
@@ -1319,7 +1397,11 @@ router.post('/students/bulk', bulkUpload.single('file'), async (req, res) => {
         }, { timeout: 60000, maxWait: 15000 });
       } catch (err) {
         const retriable = attempt < 2
-          && (String(err?.meta?.target || '').includes('rollNumber') || isTransientDbError(err));
+          && (
+            String(err?.meta?.target || '').includes('rollNumber')
+            || isAdmissionNoCollision(err)   // a lost race on the admission number
+            || isTransientDbError(err)
+          );
         if (!retriable) throw err;
         /* A fresh read of the SEATS in this class for this year, from the same
            source the constraint is enforced on — not the current-class pointer,
@@ -1377,50 +1459,71 @@ router.post('/students', async (req, res) => {
        but no enrollment is invisible to Class Management: the Promote tab would not
        offer to move them and their history would read as an empty year that
        happened to contain them. */
-    const created = await prisma.$transaction(async (tx) => {
-      /* The duplicate rule, applied HERE rather than before the transaction so
-         there is no window between the check and the write. The advisory lock on
-         the identity triple then serialises two simultaneous admissions of the
-         same child — the one that loses waits, reads the winner's row, and is
-         refused rather than both sailing through. */
-      await enrollment.lockIdentity(tx, parsed.data);
-      const duplicates = await enrollment.findDuplicateStudent(parsed.data, { client: tx });
-      if (duplicates.length) {
-        throw Object.assign(
-          new Error(enrollment.duplicateMessage(duplicates[0])),
-          { code: 'DUPLICATE_IDENTITY', status: 409, duplicate: { studentId: duplicates[0].student.id } },
-        );
-      }
+    /* The retry exists for ONE reason: an `admissionNo` unique-collision. Two
+       simultaneous admissions can read the same maximum and compute the same next
+       number, and the loser hits the unique index (P2002 on `admissionNo`). That is
+       a race, not a duplicate child, so it is retried with a fresh read — the retry
+       re-calls `admissionFieldsFor`, so the number is derived from fresh DB state
+       and nothing is carried across. The bulk loop retries the same shape.
+       A real duplicate child throws `DUPLICATE_IDENTITY` (a 409) and is NOT caught
+       here; only an `admissionNo` P2002 is. */
+    let created = null;
+    for (let attempt = 0; attempt < 3 && !created; attempt += 1) {
+      try {
+        created = await prisma.$transaction(async (tx) => {
+          /* The duplicate rule, applied HERE rather than before the transaction so
+             there is no window between the check and the write. The advisory lock on
+             the identity triple then serialises two simultaneous admissions of the
+             same child — the one that loses waits, reads the winner's row, and is
+             refused rather than both sailing through. */
+          await enrollment.lockIdentity(tx, parsed.data);
+          const duplicates = await enrollment.findDuplicateStudent(parsed.data, { client: tx });
+          if (duplicates.length) {
+            throw Object.assign(
+              new Error(enrollment.duplicateMessage(duplicates[0])),
+              { code: 'DUPLICATE_IDENTITY', status: 409, duplicate: { studentId: duplicates[0].student.id } },
+            );
+          }
 
-      /* The class the row will land in, resolved once: the roll number below needs
-         it and the create needs it. */
-      const studentData = await studentDataFrom(parsed.data);
-      const row = await tx.student.create({
-        data: {
-          id: newId('stu'),
-          ...studentData,
-          /* A blank roll number gets the next free one in that class, exactly as
-             Bulk Add does it — the same two helpers, read inside this transaction,
-             so a single admission and a bulk import cannot number the class
-             differently. Left NULL until now on purpose: the row has to exist
-             before its class is known, and a guess outside the transaction could
-             hand out a number the batch was already given. */
-          rollNumber: parsed.data.rollNumber ? parsed.data.rollNumber : await nextRollNumberFor(tx, studentData.classId),
-        },
-        include: { class: { include: { level: true } } },
-      });
-      await enrollment.syncLiveEnrollment(tx, row.id);
-      // The two legacy fee inputs become the current year's per-year record. When
-      // both are given, what was already paid is recorded as one opening payment
-      // so the starting balance is exactly the old `feeDues`.
-      await fees.applyLegacyFee(tx, {
-        studentId: row.id,
-        feeTotal: parsed.data.feeTotal,
-        feeDues: parsed.data.feeDues,
-        openingPaidOn: row.enrolledAt,
-      });
-      return tx.student.findUnique({ where: { id: row.id }, include: { class: { include: { level: true } } } });
-    }, { timeout: 60000, maxWait: 15000 });
+          /* The class the row will land in, resolved once: the roll number below needs
+             it and the create needs it. */
+          const studentData = await studentDataFrom(parsed.data);
+          const row = await tx.student.create({
+            data: {
+              id: newId('stu'),
+              ...studentData,
+              /* The admission number and date. Issued/derived INSIDE this transaction,
+                 from the numbers already issued — see `admissionFieldsFor`. */
+              ...(await admissionFieldsFor(tx, parsed.data)),
+              /* A blank roll number gets the next free one in that class, exactly as
+                 Bulk Add does it — the same two helpers, read inside this transaction,
+                 so a single admission and a bulk import cannot number the class
+                 differently. Left NULL until now on purpose: the row has to exist
+                 before its class is known, and a guess outside the transaction could
+                 hand out a number the batch was already given. */
+              rollNumber: parsed.data.rollNumber ? parsed.data.rollNumber : await nextRollNumberFor(tx, studentData.classId),
+            },
+            include: { class: { include: { level: true } } },
+          });
+          await enrollment.syncLiveEnrollment(tx, row.id);
+          // The two legacy fee inputs become the current year's per-year record. When
+          // both are given, what was already paid is recorded as one opening payment
+          // so the starting balance is exactly the old `feeDues`.
+          await fees.applyLegacyFee(tx, {
+            studentId: row.id,
+            feeTotal: parsed.data.feeTotal,
+            feeDues: parsed.data.feeDues,
+            openingPaidOn: row.enrolledAt,
+          });
+          return tx.student.findUnique({ where: { id: row.id }, include: { class: { include: { level: true } } } });
+        }, { timeout: 60000, maxWait: 15000 });
+      } catch (err) {
+        // Only a lost race on the admission number is retried; anything else (a real
+        // duplicate child, a bad class) propagates unchanged.
+        if (attempt < 2 && isAdmissionNoCollision(err)) continue;
+        throw err;
+      }
+    }
     // Auto-provision the student's login: username from the name (suffix on
     // collision), initial password = guardian contact. Null when the student
     // has no guardian contact on file (nothing to derive a password from).
@@ -1445,6 +1548,20 @@ router.post('/students', async (req, res) => {
 router.put('/students/:id', async (req, res) => {
   const parsed = studentSchemaRefined.safeParse(req.body);
   if (!parsed.success) return sendValidationError(res, parsed.error.flatten().fieldErrors);
+
+  /* `admittedOn` is read-only after creation, and `admissionNo` is never writable
+     at all. This schema is SHARED by create, bulk AND update (see `studentSchema`),
+     so the rule cannot be enforced by editing the schema — that would also refuse
+     it on create. It is enforced HERE instead: the two fields are dropped from the
+     parsed payload before anything is written, so an edit that posts them back
+     unchanged is silently ignored rather than refused, and an edit that tries to
+     change them cannot.
+     `admissionNo` is not in the schema, so it is already dropped by the parse above;
+     deleting it here too is belt-and-braces in case a future schema re-adds it.
+     This mirrors the update handler's own contract: an edit changes where a child
+     sits and who their guardian is, never the admission they were given. */
+  delete parsed.data.admittedOn;
+  delete parsed.data.admissionNo;
 
   const existing = await prisma.student.findUnique({ where: { id: req.params.id } });
   if (!existing) return sendError(res, 'Student not found', 404, 'NOT_FOUND');

@@ -237,6 +237,53 @@ let studentSeq = 0;
 const newStudentId = () => `stu-${Date.now().toString(36)}${(studentSeq += 1).toString(36)}`;
 
 /**
+ * The next ADMISSION number, derived from the numbers already issued.
+ *
+ * The admission number is a hard sequence: `ADM/0001`, `ADM/0002`, ... Issued
+ * once, at creation, and never changed and never reused — a child who leaves keeps
+ * theirs, and the next admitted child takes the next number. That rule only holds
+ * if the next number is read from the HIGHEST number already issued: deriving it
+ * from a row count or the row id is how numbers get reused (a deleted or
+ * mis-created row would shift every number after it).
+ *
+ * It lives HERE, in the admissions service, and not in `admin.routes.js`, because
+ * all three create paths must share it and `admin.routes.js` already requires this
+ * file — the reverse would be a cycle. `rollNumbersTakenIn`/`nextRollNumber` in
+ * the route are the same shape (read the taken values inside the caller's
+ * transaction, derive the next, return it) applied to roll numbers.
+ *
+ * The first number issued when none exist is `ADM/0001` — but this advances from
+ * the MAXIMUM, never assuming `ADM/0001` is free: a number may have been issued by
+ * any create path, and `ADM/0001` is only correct when nothing exists yet.
+ *
+ * Padding is four digits, zero-filled, as a MINIMUM. Past 9999 it keeps growing
+ * (`ADM/10000`) — it never wraps and never truncates, so the sequence stays
+ * monotonic and no number is ever reissued.
+ *
+ * A NULL or malformed `admissionNo` on some row must not break the read: only rows
+ * matching the `ADM/NNNN...` shape are considered, and anything else is ignored
+ * (a row from before this step, or a value this app never wrote).
+ *
+ * Do NOT allocate this outside the transaction that creates the row, and do NOT
+ * carry a number across a retry — re-call it so the number is derived from fresh
+ * DB state (see the create routes).
+ *
+ * @param {object} client a Prisma client or transaction handle
+ * @returns {Promise<string>} the next number, e.g. 'ADM/0007'
+ */
+const nextAdmissionNo = async (client) => {
+  const rows = await client.student.findMany({
+    where: { admissionNo: { not: null } },
+    select: { admissionNo: true },
+  });
+  const maxNum = rows.reduce((max, r) => {
+    const m = /^ADM\/(\d+)$/.exec(String(r.admissionNo ?? '').trim());
+    return m ? Math.max(max, parseInt(m[1], 10)) : max;
+  }, 0);
+  return `ADM/${String(maxNum + 1).padStart(4, '0')}`;
+};
+
+/**
  * Find every student an observed identity triple could plausibly be, best first.
  *
  * Used by two callers that must agree with each other: the promotion review screen
@@ -2334,6 +2381,17 @@ const saveHistoricalRecord = async ({
         // enrolledAt is NOT NULL with no default; the year start is the honest
         // floor for a record we are backfilling rather than observing.
         enrolledAt: year.startDate,
+        /* Backfill is still a CREATION, so it takes the next number on the same
+           sequence as every other create path — a child entered this way and given
+           no number is the exact gap this step exists to close. Issued inside this
+           transaction, from the numbers already issued.
+           `admittedOn` is genuinely in the past here: the year's start date is the
+           honest date for a record being written for a year that is already over,
+           and it is set the same way `enrolledAt` is. (The office types the date on
+           an ordinary admission; a backfill has no such field, so the year start is
+           the correct default rather than "today".) */
+        admissionNo: await nextAdmissionNo(tx),
+        admittedOn: year.startDate,
       },
     });
   }
@@ -2624,6 +2682,8 @@ module.exports = {
   identityLockKey,
   lockIdentity,
   titleCase,
+  // admission number sequence
+  nextAdmissionNo,
   // years
   today,
   listYears,

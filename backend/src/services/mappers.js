@@ -169,6 +169,11 @@ const mapStudent = (s) => ({
   // pre-primary level. Null when the student holds no current class.
   classLabel: s.class ? classLabel(s.class) : null,
   admissionYear: s.admissionYear,
+  // The admission number and full date of admission — issued once at creation and
+  // read-only thereafter. Returned so the office can quote the number on letters
+  // and registers, and so the TC form can print both when it lands.
+  admissionNo: s.admissionNo ?? null,
+  admittedOn: toDateStr(s.admittedOn),
   rollNumber: s.rollNumber,
   feeTotal: s.feeTotal,
   feeDues: s.feeDues,

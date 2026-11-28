@@ -283,6 +283,31 @@ model Student {
   classId         String?
   class           Class?   @relation(fields: [classId], references: [id])
   admissionYear   Int?
+  // The admission number �?" the durable fact about an admission: issued ONCE, when
+  // the row is created, and never changed and never reused. A child who leaves
+  // keeps their number, and the next admitted child takes the next one, whatever
+  // happens to any row in between.
+  //
+  // NOT derived from the id or from a row count, and specifically not from
+  // `admissionYear`: deriving it is how numbers get reused. The helper
+  // (`nextAdmissionNo`, services/enrollment.js) reads the highest number already issued
+  // and advances from it; `@unique` below is what makes "never reused" hold even
+  // if two admissions race (the loser is retried, not refused �?" see the create
+  // routes).
+  //
+  // NULLABLE on purpose: the rows that exist today have no number, and the
+  // migration that adds this column must not fail them. They stay NULL until a
+  // separate step works through them; nothing here is backfilled.
+  admissionNo     String?  @unique
+  // The full date of admission (day/month/year). `admissionYear` above stays and
+  // records the year only �?" the two are not derived from one another. The TC
+  // prints the full date, so the year alone is not enough.
+  //
+  // NULLABLE on purpose, like `admissionNo`. On create the office MAY type it, and
+  // it defaults to the creation day when blank (a school routinely enters a child
+  // weeks after they joined, and the real admission date must survive). Never
+  // rewritten by an edit.
+  admittedOn      DateTime? @db.Date
   // Roll numbers are unique per class (two classes can each have their own
   // 'STU-2026-001'), not globally — see @@unique below. Like classId this is the
   // CURRENT year's roll number; the per-year one lives on the enrollment, because
