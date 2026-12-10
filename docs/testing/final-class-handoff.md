@@ -12,6 +12,7 @@
 1. **Test against the test database only.** The backend must be started with the overrides in §4. Without them it opens the **live** school database.
 2. **The one previously known defect (F1, §7) is fixed in this build.** It is now a test case (C3) that must **pass**, not a defect to avoid. If you are reading an older copy of this document, or are on `7e17046`, you are on the broken build.
 3. **Exact wording matters.** Several checks are about which sentence and which button name appears. Quote what you saw.
+4. **Restart both servers and hard-reload after pulling.** If you had the app open before pulling this build, the browser can be holding the old frontend bundle and the old backend process. After pulling, stop **both** servers, start them again as in §4, then hard-reload the tab (Ctrl+Shift+R) **before** you run case A1. A stale tab will show you the old wording and you will report a defect that is not there.
 
 ---
 
